@@ -31,7 +31,7 @@ import sys
 import time
 from datetime import datetime
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 PROG = "python3 storage_manager.py"
 
 HOME = os.path.expanduser("~")
@@ -234,22 +234,6 @@ def is_dataless(st):
     if getattr(st, "st_flags", 0) & SF_DATALESS:
         return True
     return getattr(st, "st_blocks", 1) == 0 and st.st_size > 0
-
-
-def docker_running():
-    """True if Docker Desktop or its VM backend is active.
-
-    Exact process names, plus one specific backend path. A single loose
-    `pgrep -f` alternation can match an unrelated command line that merely
-    mentions Docker, which would block a legitimate cleanup for no reason.
-    """
-    probes = (["pgrep", "-x", "Docker"],
-              ["pgrep", "-x", "Docker Desktop"],
-              ["pgrep", "-f", "com.docker.backend"])
-    for cmd in probes:
-        if run(cmd, timeout=10).strip():
-            return True
-    return False
 
 
 # --------------------------------------------------------------------------
@@ -522,15 +506,10 @@ DEV_CACHES = [
      "Claude sandbox VM images (large re-download)", "caution"),
 ]
 
-DOCKER_DISK = "~/Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw"
-DOCKER_VMS_DIR = "~/Library/Containers/com.docker.docker/Data/vms"
 
 
 def known_cache_paths():
-    paths = {os.path.expanduser(tpl) for tpl, _why, _risk in DEV_CACHES}
-    paths.add(os.path.expanduser(DOCKER_DISK))
-    paths.add(os.path.expanduser(DOCKER_VMS_DIR))
-    return paths
+    return {os.path.expanduser(tpl) for tpl, _why, _risk in DEV_CACHES}
 
 
 def scan_dev_caches(patterns, skipped=None):
@@ -556,33 +535,6 @@ def scan_dev_caches(patterns, skipped=None):
             "evidence": {"kind": "known cache"},
         })
 
-    # Docker's VM disk is sparse: report real allocation, not apparent size.
-    # One item only: the disk file if it exists, else the whole vms folder.
-    disk = os.path.expanduser(DOCKER_DISK)
-    vms = os.path.expanduser(DOCKER_VMS_DIR)
-    path = disk if os.path.exists(disk) else (vms if os.path.exists(vms) else None)
-    if path and not is_protected(path, patterns):
-        alloc, errs = disk_usage(path)
-        try:
-            apparent = os.path.getsize(path)
-        except OSError:
-            apparent = alloc
-        if errs:
-            skipped.append({"path": path, "reason": "partially unreadable: %s" % errs[0]})
-        if alloc > 0:
-            items.append({
-                "id": item_id(path),
-                "category": "dev-cache",
-                "path": path,
-                "bytes": alloc,
-                "reason": "Docker VM disk: %s allocated (%s apparent). Removing it "
-                          "erases all Docker images, containers and volumes."
-                          % (human(alloc), human(apparent)),
-                "confidence": "high",
-                "risk": "review",
-                "evidence": {"kind": "sparse-vm-disk", "apparent": apparent,
-                             "allocated": alloc},
-            })
     return items
 
 
@@ -989,8 +941,6 @@ def reverify(it, get_index):
     if cat == "dev-cache":
         if path not in known_cache_paths():
             return "not a known cache path"
-        if ev.get("kind") == "sparse-vm-disk" and docker_running():
-            return "Docker is running; quit Docker Desktop first"
         return None
 
     if cat == "duplicate":

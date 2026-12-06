@@ -55,7 +55,7 @@ python3 storage_manager.py audit --include-review
 Results fall into three categories:
 
 - **orphans**: data in `~/Library/Application Support`, `Containers`, `Preferences`, `LaunchAgents` and `HTTPStorages` that belongs to apps that are no longer installed. A launch agent whose program still exists is treated as live.
-- **devcache**: caches from developer tools: npm, bun, pip, uv, HuggingFace, torch, Playwright, pnpm, Xcode (DerivedData and device symbols), Claude VM bundles, and Docker's VM disk.
+- **devcache**: caches from developer tools: npm, bun, pip, uv, HuggingFace, torch, Playwright, pnpm, Xcode (DerivedData and device symbols) and Claude VM bundles. The list is generic, not tied to any one product.
 - **duplicates**: byte-identical regular files under the scan roots. With no `--root`, the roots are `~/Projects`, `~/Desktop` and `~/Documents`; `audit` prints the roots it used. Hard links to the same file are not duplicates, and iCloud placeholders are skipped so that scanning never triggers a download.
 
 Sizes are allocated bytes (what the file occupies on disk), not apparent size.
@@ -70,7 +70,7 @@ Each item carries a confidence level (how sure the tool is about its verdict) an
 | `caution` | Safe to remove but costly to get back (large re-downloads), or a duplicate that something may still point at | yes               |
 | `review`  | Low confidence, or potentially destructive                                                | only with `--include-review` |
 
-Examples of `review` items: a folder with no bundle id whose name matches no installed app (guessing is how cleaners break things), any orphaned `Preferences` plist, anything whose size could only be partly read, and Docker's VM disk.
+Examples of `review` items: a folder with no bundle id whose name matches no installed app (guessing is how cleaners break things), any orphaned `Preferences` plist, and anything whose size could only be partly read.
 
 ### plan
 
@@ -97,7 +97,7 @@ Before moving anything, `apply` checks the plan itself: it must live in the plan
 3. the path still exists,
 4. the evidence still holds, checked against the live system:
    - **orphans:** a fresh LaunchServices read (never the cache) must still show that no app claims the data;
-   - **caches:** the path must be a known cache location, and Docker's VM disk is refused while Docker is running;
+   - **caches:** the path must be a known cache location from the generic list;
    - **duplicates:** both files must still be byte-identical, and not hard-linked to each other.
 
 An item that fails a check is reported with the reason and the rest continue. Items on a different volume than `~/.Trash` are refused instead of being copied.
@@ -289,7 +289,6 @@ The tests run on any platform against a throwaway home folder and never touch re
 - **No "not opened in a year" feature.** Access times (`atime`) are unreliable on macOS, so age is based on modification time (`mtime`) only.
 - **Sizes can overstate.** Sizes are allocated bytes. Hard links are counted once, but APFS clones cannot be detected, so removing one clone can free less than its reported size.
 - **SIP-protected containers.** SIP protects a metadata file inside every container, so some `~/Library/Containers` folders cannot be removed without admin rights. These are reported rather than failing silently.
-- **Docker's VM disk is sparse.** Its apparent size can be many times its real size. It is always marked `review`, it is refused while Docker is running, and removing it erases all Docker images, containers and volumes.
 - **Duplicate scanning skips library internals.** `node_modules`, `.git`, `.venv` and `__pycache__` are ignored so they never show up as duplicates of your documents.
 - **Not sandboxed.** The tool needs access to `~/Library`, which the Mac App Store does not allow, so it is distributed directly.
 

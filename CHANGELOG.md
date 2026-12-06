@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.3.0
+
+- Removed all product-specific handling. The devcache scanner is driven only by
+  the generic cache list: no process probe, no container path, no special risk
+  case. The tool now behaves identically on a Mac that has never had any
+  particular app installed.
+
 ## 1.2.0
 
 Merged the hardened core with the fixes from the code review.

@@ -202,12 +202,13 @@ class ScanTests(TmpHome):
         self.assertEqual([i for i in res["items"] if i["category"] == "orphan-app-data"], [])
         self.assertTrue(any("LaunchServices" in w for w in res["warnings"]))
 
-    def test_docker_disk_is_one_item(self):
-        disk = os.path.expanduser(sm.DOCKER_DISK)
-        write(disk, size=64 * 1024)
-        items = [i for i in sm.scan_dev_caches([]) if "docker" in i["path"].lower()]
-        self.assertEqual(len(items), 1)
-        self.assertEqual(items[0]["risk"], "review")
+    def test_no_product_specific_cache_paths_are_scanned(self):
+        # A VM disk image left behind by any single product is not special-cased:
+        # the cache list is generic, so nothing here is reported.
+        write(os.path.join(self.home, "Library", "Containers", "com.example.vm",
+                           "Data", "vms", "0", "data", "disk.raw"), size=64 * 1024)
+        items = sm.scan_dev_caches([])
+        self.assertEqual([i for i in items if "vm" in i["path"].lower()], [])
 
     def test_duplicates_skip_hard_links_and_report_real_copies(self):
         data = os.urandom(1_500_000)
@@ -326,16 +327,6 @@ class PlanApplyTests(TmpHome):
         self.assertEqual(res["operations"][0]["status"], "refused")
         self.assertTrue(os.path.exists(gone))
 
-    def test_docker_disk_refused_while_docker_runs(self):
-        self.index["ids"].append("com.docker.docker")  # Docker itself is installed
-        disk = write(os.path.expanduser(sm.DOCKER_DISK), size=64 * 1024)
-        plan = self.make_plan(include_review=True)
-        with mock.patch.object(sm, "docker_running", return_value=True):
-            res = sm.apply_plan(plan["plan_path"], yes=True)
-        self.assertEqual(res["operations"][0]["status"], "refused")
-        self.assertIn("Docker is running", res["operations"][0]["reason"])
-        self.assertTrue(os.path.exists(disk))
-
     def test_duplicate_that_changed_after_planning_is_refused(self):
         data = os.urandom(1_500_000)
         write(os.path.join(self.home, "Projects", "a", "big.bin"), data)
@@ -399,7 +390,7 @@ class ExplainTests(TmpHome):
         text, info = sm.explain()
         self.assertIn("Trash", text)
         self.assertGreater(info["trash_bytes"], 0)
-        self.assertNotIn("Docker", text)
+        self.assertNotIn("245", text)
 
     def test_time_machine_is_not_reported_when_tmutil_is_silent(self):
         self.assertFalse(sm.apfs_info()["time_machine_configured"])
@@ -469,29 +460,6 @@ class McpTests(TmpHome):
         self.assertTrue(os.path.exists(gone))
 
 
-class DockerProbeTests(TmpHome):
-    def test_probes_use_exact_names_not_a_loose_alternation(self):
-        seen = []
-
-        def fake(cmd, timeout=180):
-            seen.append(cmd)
-            return ""
-
-        with mock.patch.object(sm, "run", side_effect=fake):
-            self.assertFalse(sm.docker_running())
-        flat = " ".join(" ".join(c) for c in seen)
-        self.assertIn("-x Docker", flat)
-        self.assertIn("com.docker.backend", flat)
-        self.assertNotIn("-f Docker Desktop", flat)
-
-    def test_backend_process_is_detected(self):
-        def fake(cmd, timeout=180):
-            return "4242\n" if "com.docker.backend" in cmd else ""
-
-        with mock.patch.object(sm, "run", side_effect=fake):
-            self.assertTrue(sm.docker_running())
-
-
 class CliTests(TmpHome):
     def run_cli(self, argv):
         buf = io.StringIO()
@@ -525,6 +493,11 @@ class HygieneTests(unittest.TestCase):
             with open(path, encoding="utf-8") as f:
                 text = f.read()
             self.assertIsNone(pattern.search(text), "%s contains a user path" % name)
+
+    def test_core_has_no_product_specific_handling(self):
+        with open(os.path.join(ROOT, "storage_manager.py"), encoding="utf-8") as f:
+            text = f.read().lower()
+        self.assertNotIn("docker", text)
 
 
 if __name__ == "__main__":

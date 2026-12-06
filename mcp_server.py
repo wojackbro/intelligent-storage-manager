@@ -8,10 +8,16 @@ all diagnostics go to stderr.
 
 Tools exposed
   storage_audit    what is large, orphaned, duplicated or regenerable
-  storage_plan     dry run: items, exact bytes, a reason for each
-  storage_apply    move planned items to the Trash (requires confirm: true)
-  storage_restore  put Trashed items back using the operation log
-  storage_explain  filesystem truth: snapshots, withheld space, sparse files
+  storage_plan     dry run: signed plan with exact bytes and a reason per item
+  storage_apply    re-verify and move planned items to the Trash (confirm: true)
+  storage_restore  list, or put back, Trashed items using the operation log
+  storage_explain  filesystem truth: snapshots, Trash, sparse files
+
+Safety model: storage_apply only accepts plans this tool signed, re-checks
+every item against the live system, and only ever renames items into the
+Trash. `confirm: true` is a deliberate-action flag, not a substitute for
+human review: keep your MCP client's per-call approval turned on for
+storage_apply.
 """
 
 from __future__ import annotations
@@ -31,6 +37,9 @@ PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "storage-manager"
 SERVER_VERSION = core.VERSION
 
+MAX_AUDIT_ITEMS = 200
+MAX_PLAN_ITEMS = 300
+
 
 def log(msg):
     sys.stderr.write("[storage-manager-mcp] %s\n" % msg)
@@ -41,42 +50,39 @@ def log(msg):
 # tool implementations
 # --------------------------------------------------------------------------
 
-def tool_audit(args):
-    roots = args.get("roots") or [
-        os.path.join(core.HOME, "Projects"),
-        os.path.join(core.HOME, "Desktop"),
-        os.path.join(core.HOME, "Documents"),
-    ]
-    result = core.audit(
-        roots=roots,
+def _id_list(value):
+    if isinstance(value, str):
+        return [s.strip() for s in value.split(",") if s.strip()]
+    if isinstance(value, list):
+        return [str(v) for v in value]
+    return []
+
+
+def _scan(args):
+    return core.audit(
+        roots=args.get("roots") or None,
         min_bytes=int(float(args.get("min_size_mb", 0)) * 1024 * 1024),
         categories=args.get("categories"),
         include_review=bool(args.get("include_review", False)),
-        include_caution=bool(args.get("include_caution", False)),
     )
-    # keep the payload readable for an agent
-    result["items"] = result["items"][:200]
+
+
+def _truncate(result, limit):
+    total = len(result["items"])
+    result["items"] = result["items"][:limit]
+    if total > limit:
+        result["items_truncated"] = total - limit
     return result
 
 
+def tool_audit(args):
+    return _truncate(_scan(args), MAX_AUDIT_ITEMS)
+
+
 def tool_plan(args):
-    roots = args.get("roots") or [
-        os.path.join(core.HOME, "Projects"),
-        os.path.join(core.HOME, "Desktop"),
-        os.path.join(core.HOME, "Documents"),
-    ]
-    audit_result = core.audit(
-        roots=roots,
-        min_bytes=int(float(args.get("min_size_mb", 0)) * 1024 * 1024),
-        categories=args.get("categories"),
-        include_review=bool(args.get("include_review", False)),
-        include_caution=bool(args.get("include_caution", False)),
-    )
-    p = core.plan(audit_result,
-                  include_review=bool(args.get("include_review", False)),
-                  include_caution=bool(args.get("include_caution", False)))
-    p["items"] = p["items"][:300]
-    return p
+    p = core.plan(_scan(args), include_review=bool(args.get("include_review", False)))
+    # The plan file on disk always holds every item; only this reply is trimmed.
+    return _truncate(p, MAX_PLAN_ITEMS)
 
 
 def tool_apply(args):
@@ -85,23 +91,16 @@ def tool_apply(args):
         return {"ok": False, "error": "plan_path is required; run storage_plan first"}
     if args.get("confirm") is not True:
         return {"ok": False,
-                "error": "refusing to delete without confirm: true",
-                "hint": "run storage_plan, review items, then call again with "
-                        "confirm: true and the same plan_path"}
-    skip = args.get("skip_ids") or []
-    if isinstance(skip, str):
-        skip = [s.strip() for s in skip.split(",") if s.strip()]
-    return core.apply_plan(plan_path, yes=True, skip_ids=skip,
-                           dry=bool(args.get("dry_run", False)),
-                           include_caution=bool(args.get("include_caution", False)),
-                           include_review=bool(args.get("include_review", False)))
+                "error": "refusing to move anything without confirm: true",
+                "hint": "run storage_plan, have the user review the items, then "
+                        "call again with confirm: true and the same plan_path"}
+    return core.apply_plan(plan_path, yes=True, skip_ids=_id_list(args.get("skip_ids")),
+                           dry=bool(args.get("dry_run", False)))
 
 
 def tool_restore(args):
-    ids = args.get("op_ids") or []
-    if isinstance(ids, str):
-        ids = [i.strip() for i in ids.split(",") if i.strip()]
-    return core.restore(args.get("log_path"), ids)
+    return core.restore(args.get("log_path"), _id_list(args.get("op_ids")),
+                        restore_all=args.get("all") is True)
 
 
 def tool_explain(_args):
@@ -113,12 +112,13 @@ def tool_explain(_args):
 TOOLS = {
     "storage_audit": {
         "fn": tool_audit,
+        "annotations": {"readOnlyHint": True},
         "description": (
             "Audit this Mac's disk usage with evidence. Finds application data "
             "whose app is no longer installed (verified against the LaunchServices "
             "registry), regenerable developer/AI caches, and byte-identical duplicate "
-            "files. Read-only: nothing is modified. Returns items with exact allocated "
-            "bytes, a reason, a confidence level and a risk level."
+            "files. Does not modify your files. Returns items with allocated bytes, "
+            "a reason, a confidence level and a risk level."
         ),
         "inputSchema": {
             "type": "object",
@@ -130,22 +130,22 @@ TOOLS = {
                                          "enum": ["orphans", "devcache", "duplicates"]},
                                "description": "limit the scan; default is all three"},
                 "roots": {"type": "array", "items": {"type": "string"},
-                          "description": "roots for duplicate scanning"},
+                          "description": "roots for duplicate scanning; default is "
+                                         "~/Projects, ~/Desktop and ~/Documents"},
                 "include_review": {"type": "boolean",
-                                   "description": "include review-only items "
-                                                  "(Docker image, low confidence)"},
-                "include_caution": {"type": "boolean",
-                                    "description": "include items that are slow to "
-                                                   "regenerate, such as model caches"},
+                                   "description": "include low-confidence or "
+                                                  "potentially destructive items"},
             },
         },
     },
     "storage_plan": {
         "fn": tool_plan,
+        "annotations": {"readOnlyHint": False, "destructiveHint": False},
         "description": (
-            "Produce a dry-run cleanup plan: every candidate with exact bytes, a "
-            "human-readable reason, confidence and risk. Writes a plan file and "
-            "returns its path. Nothing is deleted. Always run this before apply."
+            "Produce a dry-run cleanup plan: every candidate with allocated bytes, a "
+            "human-readable reason, confidence and risk. Writes a signed plan file "
+            "and returns its path. Nothing is moved. Show the plan to the user "
+            "before ever calling storage_apply."
         ),
         "inputSchema": {
             "type": "object",
@@ -156,19 +156,17 @@ TOOLS = {
                                          "enum": ["orphans", "devcache", "duplicates"]}},
                 "roots": {"type": "array", "items": {"type": "string"}},
                 "include_review": {"type": "boolean"},
-                "include_caution": {"type": "boolean"},
             },
         },
     },
     "storage_apply": {
         "fn": tool_apply,
+        "annotations": {"readOnlyHint": False, "destructiveHint": True},
         "description": (
-            "Move items from a reviewed plan to the Trash and log every original and "
-            "Trash path for undo. Requires plan_path and confirm: true. The plan must "
-            "come from storage_plan (plans outside the plan folder are refused), and "
-            "every item is re-verified before it moves: id, size, modification time, "
-            "the protect list, a fresh LaunchServices check, and whether Docker is "
-            "running. Moving to the Trash does not reclaim space until the Trash is "
+            "Move items from a signed, user-reviewed plan to the Trash and log every "
+            "original and Trash path for undo. Each item is re-verified first, and "
+            "protected, changed or no-longer-qualifying items are refused. Requires "
+            "plan_path and confirm: true. Space is returned only after the Trash is "
             "emptied. Reversible with storage_restore."
         ),
         "inputSchema": {
@@ -178,40 +176,40 @@ TOOLS = {
                 "plan_path": {"type": "string",
                               "description": "path returned by storage_plan"},
                 "confirm": {"type": "boolean",
-                            "description": "must be true to delete anything"},
+                            "description": "must be true to move anything"},
                 "skip_ids": {"type": "array", "items": {"type": "string"},
                              "description": "item ids to leave alone"},
                 "dry_run": {"type": "boolean",
                             "description": "simulate but do not move anything"},
-                "include_caution": {"type": "boolean",
-                                    "description": "allow caution-risk items "
-                                                   "(slow to regenerate)"},
-                "include_review": {"type": "boolean",
-                                   "description": "allow review-risk items "
-                                                  "(Docker image, low confidence)"},
             },
         },
     },
     "storage_restore": {
         "fn": tool_restore,
+        "annotations": {"readOnlyHint": False, "destructiveHint": False},
         "description": (
             "Undo a previous apply by moving items from the Trash back to their "
-            "original paths, using the operation log."
+            "original paths. With no arguments it only lists what can be restored. "
+            "Pass op_ids to restore specific items, or all: true to restore "
+            "everything still in the Trash."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "log_path": {"type": "string"},
                 "op_ids": {"type": "array", "items": {"type": "string"}},
+                "all": {"type": "boolean",
+                        "description": "restore everything still in the Trash"},
             },
         },
     },
     "storage_explain": {
         "fn": tool_explain,
+        "annotations": {"readOnlyHint": True},
         "description": (
-            "Explain filesystem reality: free space versus APFS container free space, "
-            "local snapshots, Time Machine, sparse files and why deleting N bytes can "
-            "return less than N bytes of free space."
+            "Explain filesystem reality: free space, local snapshots, Time Machine, "
+            "what is sitting in the Trash, and why removing N bytes can return less "
+            "than N bytes of free space."
         ),
         "inputSchema": {"type": "object", "properties": {}},
     },
@@ -235,9 +233,8 @@ def handle(req):
     req_id = req.get("id")
     params = req.get("params") or {}
 
-    # JSON-RPC notifications carry no id and get no reply, including the
-    # cancellation notices clients send when they give up on a request.
-    if isinstance(method, str) and method.startswith("notifications/"):
+    # Notifications carry no id and never get a reply.
+    if "id" not in req or (isinstance(method, str) and method.startswith("notifications/")):
         return None
 
     if method == "initialize":
@@ -249,14 +246,12 @@ def handle(req):
             "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
             "instructions": (
                 "Evidence-based disk auditor. Call storage_audit to inspect, "
-                "storage_plan for a dry run, then storage_apply with "
-                "confirm:true. Items move to the Trash; say so, and never claim "
-                "space was freed or report bytes the tool did not measure."
+                "storage_plan for a dry run, show the plan to the user, and only "
+                "then call storage_apply with confirm:true. Never claim bytes the "
+                "tool did not report, and remind the user that space returns only "
+                "after the Trash is emptied."
             ),
         })
-
-    if method in ("notifications/initialized", "initialized"):
-        return None
 
     if method == "ping":
         return ok(req_id, {})
@@ -268,6 +263,7 @@ def handle(req):
                 "name": name,
                 "description": spec["description"],
                 "inputSchema": spec["inputSchema"],
+                "annotations": spec["annotations"],
             })
         return ok(req_id, {"tools": listing})
 
@@ -290,13 +286,24 @@ def handle(req):
         return ok(req_id, {"content": [{"type": "text", "text": text}],
                            "isError": bool(is_error)})
 
-    if method in ("resources/list", "prompts/list"):
-        return ok(req_id, {"resources": []} if method == "resources/list"
-                  else {"prompts": []})
+    if method == "resources/list":
+        return ok(req_id, {"resources": []})
+    if method == "prompts/list":
+        return ok(req_id, {"prompts": []})
 
-    if req_id is None:
-        return None
     return err(req_id, -32601, "method not found: %s" % method)
+
+
+def handle_one(req):
+    if not isinstance(req, dict):
+        return None
+    try:
+        return handle(req)
+    except Exception as exc:  # noqa: BLE001
+        log(traceback.format_exc())
+        if "id" not in req:
+            return None
+        return err(req.get("id"), -32603, "internal error: %s" % exc)
 
 
 def main():
@@ -324,16 +331,6 @@ def main():
         if resp:
             sys.stdout.write(json.dumps(resp) + "\n")
             sys.stdout.flush()
-
-
-def handle_one(req):
-    if not isinstance(req, dict):
-        return None
-    try:
-        return handle(req)
-    except Exception as exc:  # noqa: BLE001
-        log(traceback.format_exc())
-        return err(req.get("id"), -32603, "internal error: %s" % exc)
 
 
 if __name__ == "__main__":

@@ -1283,7 +1283,9 @@ def main(argv=None):
                 print("  %-8s            %s  (%s)" % (status, shown, op.get("reason", "")))
         print("")
         label = "would move to Trash" if args.dry else "moved to Trash"
-        print("%s: %s   operations: %d" % (label, res["moved_human"], res["count"]))
+        touched = sum(1 for op in res["operations"]
+                      if op["status"] in ("trashed", "would-trash"))
+        print("%s: %s   items: %d" % (label, res["moved_human"], touched))
         if not args.dry:
             print("Space is returned only after you empty the Trash.")
             print("log  : %s" % res["log"])
